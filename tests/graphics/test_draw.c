@@ -121,12 +121,16 @@ static void test_pass(void) {
                 assert(grid.columns * grid.rows <= limit);
                 assert(grid.width * grid.columns >= x && grid.height * grid.rows >= y);
                 assert((grid.columns - 1) * grid.width < x && (grid.rows - 1) * grid.height < y);
-                assert(grid.height == grid.width || grid.height == grid.width + 1);
+                assert(grid.height <= grid.width + 1 && grid.width <= grid.height + 1);
             }
         }
     }
     assert(pectin_grid(16, 16, 256).rows == 16);
     assert(pectin_grid(16, 16, 255).rows == 8);
+    const PectinGrid hd = pectin_grid(30, 17, 255);
+    assert(hd.width == 2 && hd.height == 1 && hd.columns == 15 && hd.rows == 17);
+    const PectinGrid portrait = pectin_grid(17, 30, 255);
+    assert(portrait.width == 1 && portrait.height == 2 && portrait.columns == 17 && portrait.rows == 15);
     uint8_t render[1536];
     PectinRenderer ctx = context();
     ctx.initialized = 1;
