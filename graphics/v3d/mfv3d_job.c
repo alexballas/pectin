@@ -2444,6 +2444,7 @@ mf_job_call(struct mf_job *job, struct mf_job *part)
                         (int)((part->bb_y1 - 1) / sh + 1) };
    if (part->tile_cover && part->cover_draws == part->draw_count) {
       struct mf_rect t = { (int)fw, (int)fh, 0, 0 };
+      unsigned touched = 0;
       for (uint32_t i = 0; i < 8; i++)
          job->cover_touch[i] |= part->cover_touch[i];
       for (int y = s.y0; y < s.y1; y++)
@@ -2451,11 +2452,20 @@ mf_job_call(struct mf_job *job, struct mf_job *part)
             const uint32_t bit = (uint32_t)y * fw + (uint32_t)x;
             if (!(part->cover_touch[bit / 32] & (1u << (bit % 32))))
                continue;
+            ++touched;
             t = (struct mf_rect){ x < t.x0 ? x : t.x0, y < t.y0 ? y : t.y0,
                                   x + 1 > t.x1 ? x + 1 : t.x1, y + 1 > t.y1 ? y + 1 : t.y1 };
          }
-      if (t.x0 < t.x1)
+      if (touched) {
          s = t;
+         /* The compositor tracks its other draws separately. Report only
+          * this pass's contribution to a shared load-and-store job. */
+         if (job->tile_cover && job->load == MF_LOAD_LOAD && job->cover_draws == job->draw_count &&
+             touched < (unsigned)((t.x1 - t.x0) * (t.y1 - t.y0))) {
+            part->store_tile_w = sw;
+            part->store_tile_h = sh;
+         }
+      }
       job->cover_draws += part->cover_draws;
    } else {
       const struct mf_rect box = { (int)part->bb_x0, (int)part->bb_y0, (int)part->bb_x1, (int)part->bb_y1 };
@@ -2821,9 +2831,16 @@ mf_job_end(struct mf_job *job, struct mf_submit_cl *submit)
       return false;
 
    job->store_bounds = (struct mf_rect){0};
+   job->store_tile_w = job->store_tile_h = 0;
    if (job->general && job->render_bbox_only && all_load && !cover && nlayers == 1 &&
        sx0 < sx1 && sy0 < sy1) {
       const uint32_t w = st_w * job->tile_w, h = st_h * job->tile_h;
+      /* Only an actual sparse list can narrow display damage. A fully
+       * clipped job still emits one coordinate outside its empty mask. */
+      if (sparse && emitted && emitted < (sx1 - sx0) * (sy1 - sy0)) {
+         job->store_tile_w = w;
+         job->store_tile_h = h;
+      }
       job->store_bounds = (struct mf_rect){
          sx0 * w, sy0 * h,
          sx1 * w < job->width ? sx1 * w : job->width,

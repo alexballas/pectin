@@ -10246,6 +10246,7 @@ RV_TILE_SETTERS
     if (mfrp_pass_writes_memory(p) || mfrp_pass_counts(p)) mfrp_enqueue(p, NULL);
     uint64_t stored;
     const BOOL writes = mfrp_pass_writes_memory(p) != 0;
+    mfrp_bound_draws(p, NULL, NULL);
     const int ok = rv_end_color_pass(p, root, &stored, &us, err, sizeof(err));
     const double t1 = rv_host_seconds();
     if (ok) {
@@ -14528,8 +14529,10 @@ static void rv_ws_air_pass_end(PectinV3DRenderCommandEncoder *e) {
         }
         rv_mirror_prepare_render(e->_airMir);
     }
-    if (gIsWindowServer && dst && dst->_width >= 1280 && dst->_height >= 720 && !rv_off_word("airbbox"))
-        mfrp_ws_bound_draws(pass, rv_ws_air_uploaded, e->_airMir);
+    if (gIsWindowServer && dst && !rv_off_word("airbbox")) {
+        const BOOL geometry = dst->_width >= 1280 && dst->_height >= 720;
+        mfrp_bound_draws(pass, geometry ? rv_ws_air_uploaded : NULL, e->_airMir);
+    }
     PectinV3DTexture *root = rv_tex_root(dst);
     uint64_t stored;
     /* Only a complete, tracked IOSurface can defer its damage notification.
@@ -14824,7 +14827,7 @@ static BOOL rv_ws_air_draw(PectinV3DRenderCommandEncoder *e, PectinV3DRenderPipe
         if (gIsWindowServer && dst->_iosurface && !dst->_viewOf) {
             mfrp_track_output(e->_airPass, (struct mfrp_output){
                 IOSurfaceGetID(dst->_iosurface), dst->_boHandle, (uint32_t)dst->_width,
-                (uint32_t)dst->_height, (uint32_t)dst->_pitch, rv_sd_region});
+                (uint32_t)dst->_height, (uint32_t)dst->_pitch, rv_sd_region, rv_sd_tiles});
         }
         if (!e->_airMir) e->_airMir = (struct rv_mirror_set *)calloc(1, sizeof(struct rv_mirror_set));
         if (e->_airMir) mfrp_pass_set_prepare_split(e->_airPass, rv_mirror_prepare_split, e->_airMir);

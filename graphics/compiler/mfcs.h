@@ -451,6 +451,9 @@ struct mfrp_output {
    uint32_t sid, handle, width, height, pitch;
    void (*mark)(uint32_t sid, uint32_t width, uint32_t height,
                 uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1);
+   /* Optional row-major bit mask of stored supertiles. Valid only during the call. */
+   void (*mark_tiles)(uint32_t sid, uint32_t width, uint32_t height,
+                      uint32_t tile_w, uint32_t tile_h, const uint32_t bits[8]);
 };
 void mfrp_track_output(struct mfrp_pass *pass, struct mfrp_output output);
 
@@ -472,10 +475,10 @@ void mfrp_pass_share(struct mfrp_pass *pass, const struct mfws_surface *surface)
  * has to do: the pass waits for all of them and calls prepare(ctx, 1). The callback must not re-enter this backend. The
  * caller owns ctx through pass end/abort and prepares the final job itself. */
 void mfrp_pass_set_prepare_split(struct mfrp_pass *pass, int (*prepare)(void *ctx, int idle), void *ctx);
-/* Called after WS mirrors are uploaded, immediately before pass end. Only narrows
- * the supertile range when verified positions or a scissor bound every draw. */
+/* Call once before pass end. With no lookup, use only recorded scissors and
+ * never examine vertex data. WindowServer can also supply uploaded geometry. */
 typedef const void *(*mfrp_ws_lookup)(void *ctx, uint32_t handle, uint32_t va, size_t *size);
-void mfrp_ws_bound_draws(struct mfrp_pass *pass, mfrp_ws_lookup lookup, void *ctx);
+void mfrp_bound_draws(struct mfrp_pass *pass, mfrp_ws_lookup lookup, void *ctx);
 int mfrp_draw(struct mfrp_pass *pass, const struct mfrp_draw_state *st, const struct mfrp_draw *dr,
               char *err, size_t err_size);
 /* Whether the variant a draw with this state needs is compiled: 1 yes (mfrp_draw will not

@@ -383,13 +383,16 @@ static void separated_triangles(void)
    CHECK(dst);
    struct mf_rt_target rt = {.load = MF_LOAD_LOAD, .store = true};
    mf_surface_init_raster(&rt.surf, dst, 0, w, h, w*4, fmt);
-   enum { LIST, TWO, UNKNOWN, SHORT, BAD_W, STRIP, CLEAR, CLIPPED, MIXED, FULL, MANY, TOO_MANY };
-   for (unsigned mode = LIST; mode <= TOO_MANY; ++mode) {
+   enum { LIST, TWO, UNKNOWN, SHORT, BAD_W, STRIP, CLEAR, CLIPPED, MIXED, FULL, MANY, TOO_MANY,
+          APP, APP_UNKNOWN, APP_VERTEX, APP_COUNT, APP_WRITE, APP_SPLIT, APP_CLEAR,
+          SHARED, SHARED_CLEAR, SHARED_NO_MASK };
+   for (unsigned mode = LIST; mode <= SHARED_NO_MASK; ++mode) {
+      uint8_t visibility = 0;
       struct mfrp_pass *p = calloc(1, sizeof(*p));
       CHECK(p);
       p->width = w; p->height = h;
       p->nrt = p->samples = p->layers = p->njobs = 1;
-      rt.load = mode == CLEAR ? MF_LOAD_CLEAR : MF_LOAD_LOAD;
+      rt.load = mode == CLEAR || mode == APP_CLEAR ? MF_LOAD_CLEAR : MF_LOAD_LOAD;
       struct mf_job *j = &p->job;
       CHECK(mf_job_begin_targets(&g_dev, j, NULL, &rt, 1, w, h, 1));
       j->render_bbox_only = true;
@@ -416,17 +419,47 @@ static void separated_triangles(void)
          if (mode == FULL) draw.has_scissor = false;
          rp_record_clip(p, &p->qc[0], &draw);
       }
-      mfrp_ws_bound_draws(p, unmapped, NULL);
+      if (mode >= APP) {
+         j->draw_count = 2;
+         p->qc[1] = p->qc[0];
+         p->qc[0] = (struct rp_qc_bounds){.clip={0,0,20,20}};
+         if (mode != APP_VERTEX)
+            p->qc[1] = (struct rp_qc_bounds){.clip={w-20,h-20,w,h}};
+         if (mode == APP_UNKNOWN) p->qc[1] = (struct rp_qc_bounds){0};
+         if (mode == APP_COUNT) p->vis_mode = &visibility;
+         if (mode == APP_WRITE) p->writes_memory = true;
+         if (mode == APP_SPLIT) p->njobs = 2;
+      }
+      mfrp_bound_draws(p, mode >= APP ? NULL : unmapped, NULL);
       struct mf_submit_cl cmd;
+      if (mode >= SHARED) {
+         struct mf_job parent;
+         CHECK(mf_job_begin(&g_dev, &parent, &rt.surf, mode == SHARED_CLEAR ? MF_LOAD_CLEAR : MF_LOAD_LOAD,
+                            (const float[4]){0}));
+         parent.render_bbox_only = true;
+         parent.tile_cover = mode != SHARED_NO_MASK;
+         CHECK(mf_job_call(&parent, j));
+         CHECK(mf_job_end(&parent, &cmd));
+         CHECK((j->store_tile_w && j->store_tile_h) == (mode == SHARED));
+         CHECK(j->store_bounds.x1 == w && j->store_bounds.y1 == h);
+         CHECK(parent.perf_st_emit == (mode == SHARED ? 2 : parent.perf_st_grid));
+         mf_job_destroy(&parent);
+         mf_job_destroy(j);
+         free(p);
+         continue;
+      }
       CHECK(mf_job_end(j, &cmd));
-      if (mode == LIST || mode == TWO || mode == MIXED || mode == MANY) {
+      if (mode == LIST || mode == TWO || mode == MIXED || mode == MANY || mode == APP) {
          CHECK(j->perf_st_emit == (mode == MIXED ? 3 : 2));
+         CHECK(j->store_tile_w && j->store_tile_h);
          CHECK(!j->store_bounds.x0 && !j->store_bounds.y0);
          CHECK(j->store_bounds.x1 == w && j->store_bounds.y1 == h);
       } else if (mode == CLIPPED) {
          CHECK(j->perf_st_emit == 1);
+         CHECK(!j->store_tile_w && !j->store_tile_h);
       } else {
          CHECK(j->perf_st_emit == j->perf_st_grid);
+         CHECK(!j->store_tile_w && !j->store_tile_h);
       }
       mf_job_destroy(j);
       free(p);

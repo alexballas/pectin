@@ -60,6 +60,31 @@ static void rv_sd_region(uint32_t sid, uint32_t w, uint32_t h,
     os_unfair_lock_unlock(&gRvSdLock);
 }
 
+/* Keep disjoint stores disjoint. A swap must see every run from a job at
+ * once, and the V3D supertile size can differ from the damage cell size. */
+static void rv_sd_tiles(uint32_t sid, uint32_t w, uint32_t h, uint32_t tw, uint32_t th, const uint32_t bits[8]) {
+    os_unfair_lock_lock(&gRvSdLock);
+    RvStageDamage *s = rv_sd_find(sid);
+    if (s && s->valid) {
+        unsigned cols = tw ? 1 + (w - 1) / tw : 0, rows = th ? 1 + (h - 1) / th : 0;
+        if (s->w != w || s->h != h || !cols || !rows || (uint64_t)cols * rows > 255) {
+            s->valid = 0;
+        } else {
+            for (unsigned y = 0; y < rows; ++y) {
+                for (unsigned x = 0; x < cols;) {
+                    unsigned b = y * cols + x;
+                    if (!(bits[b / 32] & (1u << (b % 32)))) { ++x; continue; }
+                    unsigned first = x;
+                    do { ++x; ++b; } while (x < cols && (bits[b / 32] & (1u << (b % 32))));
+                    rv_sd_record(s, first * tw, y * th, x == cols ? w : x * tw,
+                                 y + 1 == rows ? h : (y + 1) * th);
+                }
+            }
+        }
+    }
+    os_unfair_lock_unlock(&gRvSdLock);
+}
+
 /* a draw of 'cnt' vertices (x, y first, 'stride' floats apart) clipped to [cx0, cx1) x [cy0, cy1) of a
  * target of w x h pixels. One pixel of slack on every side covers any rasterisation rule. */
 static void rv_sd_draw(uint32_t sid, uint32_t w, uint32_t h, const float *xy, unsigned stride,

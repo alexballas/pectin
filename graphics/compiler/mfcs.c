@@ -8393,7 +8393,7 @@ struct rp_chunk {
    struct mf_bo bo[];
 };
 
-/* A desktop pass with more draws than this renders the whole bounding box of its draws. */
+/* A pass with more draws than this renders the whole bounding box of its draws. */
 #define RP_BOUND_DRAWS 64
 /* Apple's largest offset of a visibility result is 262,136 bytes. */
 #define RP_MAX_COUNTERS 32768u
@@ -9328,8 +9328,14 @@ rp_mark_store(const struct mfrp_pass *ps, bool ok)
        !rt->resolve.bo && s->bo && s->bo->handle == out->handle && !s->offset &&
        s->tiling == MF_TILING_RASTER && s->stride == out->pitch &&
        s->width == out->width && s->height == out->height &&
-       ps->width == out->width && ps->height == out->height)
+       ps->width == out->width && ps->height == out->height) {
+      if (out->mark_tiles && ps->job.store_tile_w) {
+         out->mark_tiles(out->sid, out->width, out->height, ps->job.store_tile_w,
+                         ps->job.store_tile_h, ps->job.cover_touch);
+         return;
+      }
       r = ps->job.store_bounds;
+   }
    out->mark(out->sid, out->width, out->height, r.x0, r.y0, r.x1, r.y1);
 }
 
@@ -11163,7 +11169,7 @@ rp_cover_draw(struct mfrp_pass *ps, const struct rp_qc_bounds *q, mfrp_ws_lookup
       mf_job_cover(&ps->job, &q->clip, 1, NULL, 0);
       return true;
    }
-   if (!q->n)
+   if (!lookup || !q->n)
       return false;
    const uint8_t *vp = rp_qc_input(q->vertex, q->voff, q->vertex_bytes, lookup, ctx);
    const uint8_t *mp = rp_qc_input(q->matrix, q->moff, 64, lookup, ctx);
@@ -11229,12 +11235,16 @@ rp_cover_draw(struct mfrp_pass *ps, const struct rp_qc_bounds *q, mfrp_ws_lookup
 }
 
 void
-mfrp_ws_bound_draws(struct mfrp_pass *ps, mfrp_ws_lookup lookup, void *ctx)
+mfrp_bound_draws(struct mfrp_pass *ps, mfrp_ws_lookup lookup, void *ctx)
 {
-   if (!ps || !lookup || ps->failed || ps->njobs != 1 || !ps->job.draw_count ||
+   if (!ps || ps->failed || ps->njobs != 1 || !ps->job.draw_count ||
        ps->job.draw_count > ARRAY_SIZE(ps->qc) || ps->nrt != 1 || ps->samples != 1 ||
        ps->layers != 1 || ps->zs_on || !ps->job.render_bbox_only ||
        ps->width > 8192 || ps->height > 8192)
+      return;
+   /* Without uploaded geometry a single scissor already matches the job's
+    * bounding box. Keep visibility and shader side effects on the normal path. */
+   if (!lookup && (ps->job.draw_count < 2 || ps->writes_memory || ps->vis_mode))
       return;
    struct mf_job *job = &ps->job;
    job->tile_cover = true;

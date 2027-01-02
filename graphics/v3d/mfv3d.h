@@ -540,9 +540,11 @@ enum mf_early_depth {
 };
 
 struct mf_job {
-   /* Half-open pixel extent of contiguous loaded tiles stored by the RCL.
-    * Empty when callers cannot assume preservation outside a rectangle. */
+   /* Half-open extent of loaded tiles stored by the RCL. Empty when callers
+    * cannot assume preservation outside a rectangle. When the emitted set
+    * has holes, cover_touch gives its supertiles at the pixel size below. */
    struct mf_rect store_bounds;
+   uint32_t store_tile_w, store_tile_h;
    struct mf_device *dev;
    struct mf_cl bcl, rcl, indirect;
    struct mf_bo *bcl_bo, *rcl_bo, *indirect_bo, *tile_alloc, *tile_state;

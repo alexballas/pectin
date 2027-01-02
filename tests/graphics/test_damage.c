@@ -32,6 +32,35 @@ static void scaled_bounds(int w, int h) {
 }
 
 int main(void) {
+    // At 1920x1080 the last row of the supertile grid is clipped. Include
+    // a horizontal run across two mask words, preserving the holes.
+    int rects[RV_SD_MAX_RECTS][4];
+    const uint32_t bits[8] = {1u | (1u << 31), 1u, [7] = 1u << 30};
+    assert(rv_sd_take(2, 1920, 1080, 7, 0, rects) == -1);
+    for (int pass = 0; pass < 2; ++pass) {
+        rv_sd_tiles(2, 1920, 1080, 128, 64, bits);
+        assert(rv_sd_take(2, 1920, 1080, 7, 0, rects) == 3);
+        assert(rects[0][0] == 0 && rects[0][1] == 0 && rects[0][2] == 128 && rects[0][3] == 64);
+        assert(rects[1][0] == 128 && rects[1][1] == 128 && rects[1][2] == 384 && rects[1][3] == 192);
+        assert(rects[2][0] == 1792 && rects[2][1] == 1024 && rects[2][2] == 1920 && rects[2][3] == 1080);
+    }
+    rv_sd_tiles(2, 1920, 1080, 64, 64, bits);   // too many tiles
+    assert(rv_sd_take(2, 1920, 1080, 7, 0, rects) == -1);
+    rv_sd_tiles(2, 1920, 1080, 128, 64, bits);
+    rv_sd_region(2, 1920, 1080, 0, 0, 0, 0);   // failed after submission
+    assert(rv_sd_take(2, 1920, 1080, 7, 0, rects) == -1);
+    // The source grid need not line up with the 128x64 staging cells.
+    // Combine its damage with a previous draw, rounding out on all sides.
+    rv_sd_region(2, 1920, 1080, 0, 64, 128, 192);
+    rv_sd_tiles(2, 1920, 1080, 192, 96, (uint32_t[8]){1u << 11});
+    assert(rv_sd_take(2, 1920, 1080, 7, 0, rects) == 1);
+    assert(rects[0][0] == 0 && rects[0][1] == 64 && rects[0][2] == 384 && rects[0][3] == 192);
+    // A checkerboard exceeds the rectangle limit and must force a full copy.
+    uint32_t alternating[8];
+    for (unsigned i = 0; i < 8; ++i) alternating[i] = 0x55555555;
+    rv_sd_tiles(2, 1920, 1080, 128, 64, alternating);
+    assert(rv_sd_take(2, 1920, 1080, 7, 0, rects) == -1);
+    assert(rv_sd_take(2, 1920, 1080, 7, 0, rects) == 0);
     scaled_bounds(1000, 600);
     scaled_bounds(1024, 614);
     scaled_bounds(1120, 672);
