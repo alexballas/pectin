@@ -525,8 +525,8 @@ void mfrp_wait_writes(uint32_t handle, uint32_t va);
 void mfrp_desktop_barrier(void);
 /* Finish encoding. A queued pass owns all its scratch until retirement. */
 int mfrp_pass_end(struct mfrp_pass *pass, uint64_t *gpu_us, char *err, size_t err_size);
-/* As above, for a single image of a private 2D mip chain. The caller publishes
- * next_gen on the root texture only if the pass succeeds. */
+/* For a private 2D texture, retain unaffected mips or update a sampled
+ * single-level tile copy. Publish next_gen only if the pass succeeds. */
 int mfrp_pass_end_mip(struct mfrp_pass *pass, const struct mfcs_texture *root, uint64_t next_gen,
                       uint64_t *gpu_us, char *err, size_t err_size);
 /* Drop a pass without running it. */

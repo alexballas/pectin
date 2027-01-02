@@ -511,6 +511,107 @@ static void etc_sizes(void)
    }
 }
 
+static void store_image(struct mfrp_ticket *ticket)
+{
+   char err[256];
+   struct mfrp_pass_desc pd = { .width = 64, .height = 32 };
+   pd.color[0] = (struct mfrp_attachment){ .handle = src->handle, .va = src->offset,
+      .width = 64, .height = 32, .pitch = 256, .pixel_format = 70, .load = 2,
+      .store = 1, .gpu_clean = 1, .no_post_sync = 1 };
+   struct mfrp_pass *pass = mfrp_pass_begin(&pd, err, sizeof(err));
+   CHECK(pass);
+   if (ticket) mfrp_enqueue(pass, ticket);
+   uint64_t us;
+   CHECK(mfrp_pass_end_mip(pass, &chain, chain.gen + 1, &us, err, sizeof(err)) == !reject_submit);
+   if (!reject_submit) ++chain.gen;
+}
+
+static void single_level_stores(void)
+{
+   chain = (struct mfcs_texture){ .handle = src->handle, .va = src->offset,
+      .width = 64, .height = 32, .pitch = 256, .pixel_format = 70, .gen = 1,
+      .levels = 1, .owned_bo = 1, .gpu_clean = 1, .no_post_sync = 1 };
+   copies(1);
+   CHECK(g_shadow_cache_n == 1);
+   uint32_t tiled = g_shadow_cache[0]->dst.bo->handle;
+   store_image(NULL);
+   CHECK(g_shadow_cache_n == 1 && g_shadow_cache[0]->dst.bo->handle == tiled);
+   const struct mf_submit_cl *cl = &gpu.cl[gpu.cl_count - 1];
+   unsigned i = 0;
+   while (i < cl->bo_handle_count && cl->bo_handles[i] != tiled) ++i;
+   CHECK(i < cl->bo_handle_count);
+   copies(0);
+   store_image(NULL);
+   store_image(NULL); /* a picture drawn in two passes */
+   CHECK(g_shadow_cache_n == 1 && g_shadow_cache[0]->unread_px == 2 * 64 * 32);
+   copies(0);
+   CHECK(!g_shadow_cache[0]->unread_px);
+   for (unsigned n = 0; n < 3; ++n) {
+      CHECK(g_shadow_cache_n == 1);
+      store_image(NULL);
+   }
+   CHECK(!g_shadow_cache_n); /* two images without a reader, no third */
+   copies(1);
+   struct mfrp_pass *reader = sample();
+   store_image(NULL);
+   CHECK(reader->shadow[0].cache_ent->evicted);
+   rp_pass_free_locked(reader);
+   copies(1);
+   ++chain.gen; /* intervening CPU write */
+   store_image(NULL);
+   copies(1);
+   chain.owned_bo = 0;
+   store_image(NULL);
+   chain.owned_bo = 1;
+   copies(1);
+   chain.surface_id = 7;
+   store_image(NULL);
+   chain.surface_id = 0;
+   copies(1);
+   chain.pitch += 16;
+   store_image(NULL);
+   chain.pitch -= 16;
+   copies(1);
+
+   struct mfrp_ticket ticket = {0};
+   g_kio_used = &g_kio;
+   g_kio.queued_compute = true;
+   failed_receipt = completed + 1;
+   store_image(&ticket);
+   CHECK(g_shadow_cache_n == 1 && g_shadow_cache[0]->pins == 1 && ticket.outstanding);
+   CHECK(last_write == g_shadow_cache[0]->dst.bo->handle);
+   CHECK(!mfrp_finish(&ticket) && !g_shadow_cache_n);
+   failed_receipt = 0;
+   copies(1);
+   /* The GPU has the reader already, so the next picture can go to the same copy. Not so once another reader is
+    * still encoded. */
+   ticket = (struct mfrp_ticket){0};
+   tiled = g_shadow_cache[0]->dst.bo->handle;
+   for (unsigned open = 0; open < 2; ++open) {
+      reader = sample();
+      reader->ticket = &ticket;
+      reader->receipt = completed + in_flight_count + 1;
+      rp_in_flight(reader);
+      struct mfrp_pass *other = open ? sample() : NULL;
+      store_image(&ticket);
+      CHECK(g_shadow_cache_n == !open);
+      if (!open) CHECK(g_shadow_cache[0]->pins == 2 && g_shadow_cache[0]->dst.bo->handle == tiled);
+      CHECK(mfrp_finish(&ticket) && g_shadow_cache_n == !open);
+      if (!open) CHECK(!g_shadow_cache[0]->pins);
+      copies(open);
+      if (other) rp_pass_free_locked(other);
+   }
+   ticket = (struct mfrp_ticket){0};
+   reject_submit = true;
+   store_image(&ticket);
+   CHECK(!ticket.outstanding && !g_shadow_cache_n);
+   reject_submit = false;
+   g_kio_used = NULL;
+   copies(1);
+   shadow_cache_clear_locked();
+   puts("PASS single-level tile stores, skipped reads, pinned readers and failed stores");
+}
+
 int main(void)
 {
    mf_offline_init(&gpu);
@@ -628,6 +729,7 @@ int main(void)
       }
    CHECK(gpu.tfu_count == start + 300);
    shadow_cache_clear_locked();
+   single_level_stores();
    mf_bo_destroy(&g_dev, src);
    mf_device_finish(&g_dev);
    puts("PASS queue dependencies, shared readers, writers, failure, mip transfers, aliases and abort");

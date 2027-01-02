@@ -9247,16 +9247,16 @@ static void rv_app_shader_tex(struct mfcs_texture *mt, id obj, struct rv_mirror_
 
 /* Only an owned 2D allocation has a complete write history. Both Metal
  * encoders snapshot its previous layout before the store and publish the
- * reserved version only after submission succeeds. The pass checks that
- * a single level was actually stored before retaining other levels. */
+ * reserved version only after submission succeeds. The pass checks the
+ * stored image before reusing a tiled copy or retaining other levels. */
 static int rv_end_color_pass(struct mfrp_pass *pass, PectinV3DTexture *root,
                              uint64_t *stored, uint64_t *us, char *err, size_t errSize) {
     struct mfcs_texture chain;
-    const BOOL mip = root && root->_rvLevels > 1 && root->_rvKind == RV_TEX_2D &&
-                     !root->_iosurface && !root->_parentBuf && root->_boHandle;
-    if (mip) rv_app_tex(&chain, root, NULL);
+    const BOOL tracked = root && root->_rvKind == RV_TEX_2D && !root->_iosurface && !root->_parentBuf &&
+                         root->_boHandle && (root->_rvLevels > 1 || rv_owned_texture(root));
+    if (tracked) rv_app_tex(&chain, root, NULL);
     *stored = root ? ++gPectinTexGen : 0;
-    return mfrp_pass_end_mip(pass, mip ? &chain : NULL, *stored, us, err, errSize);
+    return mfrp_pass_end_mip(pass, tracked ? &chain : NULL, *stored, us, err, errSize);
 }
 
 static void rv_app_sampler(struct mfcs_sampler *ms, id so) {

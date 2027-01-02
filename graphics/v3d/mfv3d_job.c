@@ -2130,9 +2130,14 @@ emit_general_tile_list(struct mf_job *job, uint32_t layer)
       /* 4x: the samples (ALL_SAMPLES), and / or the resolve - the average of the four
        * (DECIMATE_MODE_4X), as v3dv stores a subpass's resolve attachments from the same
        * tile buffer (v3dvx_cmd_buffer.c cmd_buffer_render_pass_emit_store) */
+      const struct mf_surface *second = job->msaa ? &rt->resolve : NULL;
+      /* A single-sample pass can also store RT0 in the tiled layout
+       * used by the next sampling pass, from the very same tile. */
+      if (!job->msaa && !i && job->has_copy)
+         second = &job->copy;
       for (int k = 0; k < 2; k++) {
-         const struct mf_surface *s = k ? &rt->resolve : &rt->surf;
-         if (k ? !job->msaa || !s->bo : !rt->store)
+         const struct mf_surface *s = k ? second : &rt->surf;
+         if (k ? !s || !s->bo : !rt->store)
             continue;
          mf_cl_emit(cl, STORE_TILE_BUFFER_GENERAL, store) {
             store.buffer_to_store = RENDER_TARGET_0 + i;
@@ -2142,8 +2147,8 @@ emit_general_tile_list(struct mf_job *job, uint32_t layer)
             store.r_b_swap = swap_rb(s->format);
             store.memory_format = mem_format(s->tiling);
             store.height_in_ub_or_stride = s->tiling == MF_TILING_RASTER ? s->stride : s->padded_height_ub;
-            store.decimate_mode = k ? V3D_DECIMATE_MODE_4X
-                                    : job->msaa ? V3D_DECIMATE_MODE_ALL_SAMPLES : V3D_DECIMATE_MODE_SAMPLE_0;
+            store.decimate_mode = !job->msaa ? V3D_DECIMATE_MODE_SAMPLE_0
+                                             : k ? V3D_DECIMATE_MODE_4X : V3D_DECIMATE_MODE_ALL_SAMPLES;
          }
          has_store = true;
       }

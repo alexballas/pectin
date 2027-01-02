@@ -8433,6 +8433,7 @@ struct mfrp_pass {
    } shadow[RP_MAX_SHADOWS];
    uint32_t nshadow;
    uint32_t nshadow_copied;        /* shadows the TFU has filled (before an earlier job) */
+   struct shadow_cache_ent *stored_shadow; /* pinned until the render job retires */
    bool failed;
    /* A pass whose draws do not fit one V3D job (MF_MAX_JOB_BOS buffers, control
     * list space) runs as several jobs in order: each one after the first loads
@@ -8668,6 +8669,7 @@ struct shadow_cache_ent {
    uint32_t dirty_levels; /* valid layout, these images need a TFU refresh before sampling */
    bool valid;
    bool evicted;
+   uint64_t unread_px;    /* stored by render jobs since the last pass that sampled it */
    uint32_t pins;
    uint64_t lru_tick;
 };
@@ -8718,16 +8720,23 @@ shadow_cache_clear_locked(void)
 }
 
 static void
-shadow_cache_invalidate_locked(uint32_t handle, uint32_t sid)
+shadow_cache_invalidate_except_locked(uint32_t handle, uint32_t sid, const struct shadow_cache_ent *keep)
 {
    if (!handle && !sid)
       return;
    for (uint32_t i = 0; i < g_shadow_cache_n; ) {
-      if (g_shadow_cache[i]->handle == handle || (sid && g_shadow_cache[i]->surface_id == sid))
+      const struct shadow_cache_ent *e = g_shadow_cache[i];
+      if (e != keep && (e->handle == handle || (sid && e->surface_id == sid)))
          shadow_cache_remove_at_locked(i);
       else
          i++;
    }
+}
+
+static void
+shadow_cache_invalidate_locked(uint32_t handle, uint32_t sid)
+{
+   shadow_cache_invalidate_except_locked(handle, sid, NULL);
 }
 
 /* Images of a tiled copy: a cube map has 6, one mip chain each. */
@@ -8936,6 +8945,7 @@ shadow_acquire_and_copy_locked(const struct mfcs_texture *bt, enum mf_format mf,
             }
             ent->lru_tick = ++g_shadow_lru;
             ent->pins++;
+            ent->unread_px = 0;
             mf_perf_record_shadow_hit();
             out->cache_ent = ent;
             out->dst = ent->dst;
@@ -9268,6 +9278,8 @@ rp_alloc(struct mfrp_pass *ps, uint32_t size, struct mf_bo **bo, uint32_t *off)
 static void
 rp_release_shadows_locked(struct mfrp_pass *ps)
 {
+   shadow_cache_unpin_locked(ps->stored_shadow);
+   ps->stored_shadow = NULL;
    for (uint32_t i = 0; i < ps->nshadow; i++) {
       if (ps->shadow[i].cache_ent) {
          shadow_cache_unpin_locked(ps->shadow[i].cache_ent);
@@ -10390,6 +10402,7 @@ rp_shadow(struct mfrp_pass *ps, const struct mfcs_texture *bt, enum mf_format mf
                sh->needs_copy = true;
                ent->valid = false; /* stays invalid on abort or a failed transfer */
             } else {
+               ent->unread_px = 0;
                mf_perf_record_shadow_hit();
             }
             return &sh->dst;
@@ -11322,6 +11335,63 @@ mfrp_pass_end(struct mfrp_pass *ps, uint64_t *gpu_us, char *err, size_t err_size
    return mfrp_pass_end_mip(ps, NULL, 0, gpu_us, err, err_size);
 }
 
+/* Whether every reader of a tiled copy is a job the GPU already has. It renders in order, so a later job can store
+ * into the copy. A pass that is still encoded, or waits in the compositor's job, has to see the copy as it is. */
+static bool
+rp_readers_queued(const struct shadow_cache_ent *e)
+{
+   uint32_t queued = 0;
+   for (unsigned i = 0; i < in_flight_count; ++i) {
+      const struct mfrp_pass *ps = in_flight[i];
+      if (!__atomic_load_n(&ps->receipt, __ATOMIC_ACQUIRE))
+         continue;
+      queued += ps->stored_shadow == e;
+      for (uint32_t k = 0; k < ps->nshadow; ++k)
+         queued += ps->shadow[k].cache_ent == e;
+   }
+   return queued == e->pins;
+}
+
+/* A private texture sampled after its last draw already has a tiled copy.
+ * Store into both layouts while the new pixels are on chip. Outside the
+ * render list both images still contain exactly the same generation.
+ * Nobody may sample the copy again, so stop once two whole images went there
+ * unread. That costs about half of the transfer it can save. */
+static void
+rp_store_shadow(struct mfrp_pass *ps, const struct mfcs_texture *root, uint64_t next_gen)
+{
+   const struct mf_rt_target *rt = &ps->rts[0];
+   const struct mf_surface *s = &rt->surf;
+   if (!root || !root->owned_bo || !root->gen || !next_gen || root->gen == next_gen ||
+       ps->output.sid || root->surface_id || root->kind != MFCS_TEX_2D || root->levels > 1 || root->layers > 1 ||
+       ps->failed || ps->njobs != 1 || ps->nrt != 1 || ps->samples != 1 || ps->layers != 1 ||
+       ps->zs_on || ps->vis_mode || ps->job.counted || ps->writes_memory || !rt->store || rt->resolve.bo ||
+       !s->bo || s->tiling != MF_TILING_RASTER || s->bo->handle != root->handle ||
+       s->bo->offset != root->va || s->offset || root->offset || s->stride != root->pitch ||
+       s->width != root->width || s->height != root->height || ps->width != s->width || ps->height != s->height ||
+       (s->format != MF_FORMAT_BGRA8_UNORM && s->format != MF_FORMAT_RGBA8_UNORM &&
+        s->format != MF_FORMAT_RGBA16F) ||
+       ps->job.bo_count >= MF_MAX_JOB_BOS || !mf_job_has_room(&ps->job, 64, 256))
+      return;
+   const struct mf_job *job = &ps->job;
+   const uint64_t all = (uint64_t)s->width * s->height;
+   const uint64_t px = !job->render_bbox_only ? all : job->bb_x1 <= job->bb_x0 || job->bb_y1 <= job->bb_y0 ? 0 :
+                       (uint64_t)(job->bb_x1 - job->bb_x0) * (job->bb_y1 - job->bb_y0);
+   for (uint32_t i = 0; i < g_shadow_cache_n; ++i) {
+      struct shadow_cache_ent *e = g_shadow_cache[i];
+      if (!e->valid || e->unread_px + px > 2 * all || e->dirty_levels || e->surface_id || e->levels != 1 ||
+          !shadow_cache_matches(e, root, s->format, 1) || !rp_readers_queued(e))
+         continue;
+      e->unread_px += px;
+      ps->job.copy = e->dst;
+      ps->job.has_copy = true;
+      ps->stored_shadow = e;
+      ++e->pins;
+      e->valid = false; /* only publish on successful submission */
+      break;
+   }
+}
+
 int
 mfrp_pass_end_mip(struct mfrp_pass *ps, const struct mfcs_texture *root, uint64_t next_gen,
                   uint64_t *gpu_us, char *err, size_t err_size)
@@ -11338,7 +11408,9 @@ mfrp_pass_end_mip(struct mfrp_pass *ps, const struct mfcs_texture *root, uint64_
       ok = 0;
    if (ok) {
       const uint64_t t0 = mf_perf_now_ns();
-      const bool shared = !root && rp_share(ps);
+      const bool shared = (!root || root->levels <= 1) && rp_share(ps);
+      if (!shared)
+         rp_store_shadow(ps, root, next_gen);
       if (!shared && !mf_job_end(&ps->job, &sub)) {
          snprintf(err, err_size, "render job encoding failed (%u BOs)", ps->job.bo_count);
          ok = 0;
@@ -11357,8 +11429,15 @@ mfrp_pass_end_mip(struct mfrp_pass *ps, const struct mfcs_texture *root, uint64_
             const struct mf_rt_target *rt = &ps->rts[i];
             if (!rt->surf.bo || !rt->store)
                continue;
-            if (root && !ps->failed && ps->njobs == 1 && ps->nrt == 1 && ps->samples == 1 &&
-                ps->layers == 1 && !ps->zs_on && !rt->resolve.bo)
+            if (ps->stored_shadow) {
+               struct shadow_cache_ent *e = ps->stored_shadow;
+               shadow_cache_invalidate_except_locked(e->handle, 0, e);
+               e->gen = next_gen;
+               e->valid = true;
+               if (ps->receipt)
+                  mf_iokit_note_write(e->dst.bo->handle, ps->receipt);
+            } else if (root && root->levels > 1 && !ps->failed && ps->njobs == 1 && ps->nrt == 1 &&
+                       ps->samples == 1 && ps->layers == 1 && !ps->zs_on && !rt->resolve.bo)
                shadow_cache_store_mip_locked(&rt->surf, root, next_gen);
             else
                shadow_cache_invalidate_locked(rt->surf.bo->handle, ps->output.sid);
